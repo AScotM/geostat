@@ -1,866 +1,571 @@
+
+#!/usr/bin/env python3
+
+import argparse
 import csv
+import json
 import math
-import random
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Generator, List, Optional, Tuple
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
 from scipy.optimize import curve_fit
 from scipy.spatial import cKDTree
 
 
-@dataclass
+VERSION = "2.0.0"
+MODELS = ("spherical", "exponential", "gaussian")
+
+
+@dataclass(frozen=True)
 class DataPoint:
     x: float
     y: float
     value: float
 
 
-@dataclass
+@dataclass(frozen=True)
 class VariogramModel:
     nugget: float
     sill: float
     range_param: float
-    model_type: str
+    model_type: str = "spherical"
+
+    def __post_init__(self):
+        if self.model_type not in MODELS:
+            raise ValueError("Unsupported variogram model")
+        if not all(
+            math.isfinite(v)
+            for v in (self.nugget, self.sill, self.range_param)
+        ):
+            raise ValueError("Variogram parameters must be finite")
+        if self.nugget < 0 or self.sill < 0:
+            raise ValueError("Nugget and partial sill must be nonnegative")
+        if self.range_param <= 0:
+            raise ValueError("Range must be positive")
+
+    @property
+    def total_sill(self):
+        return self.nugget + self.sill
+
+
+@dataclass(frozen=True)
+class VariogramResult:
+    lags: np.ndarray
+    semivariance: np.ndarray
+    counts: np.ndarray
+
+
+@dataclass(frozen=True)
+class ValidationMetrics:
+    count: int
+    mae: float
+    rmse: float
+    bias: float
+    r2: float
+
+    def to_dict(self):
+        return {
+            "count": self.count,
+            "mae": self.mae,
+            "rmse": self.rmse,
+            "bias": self.bias,
+            "r2": self.r2,
+        }
+
+
+def variogram_function(h, model):
+    h = np.asarray(h, dtype=float)
+
+    r = model.range_param
+    n = model.nugget
+    s = model.sill
+
+    if model.model_type == "spherical":
+        ratio = h / r
+        result = n + s * np.where(
+            ratio < 1,
+            1.5 * ratio - 0.5 * ratio ** 3,
+            1.0,
+        )
+    elif model.model_type == "exponential":
+        result = n + s * (-np.expm1(-3.0 * h / r))
+    elif model.model_type == "gaussian":
+        result = n + s * (-np.expm1(-3.0 * (h / r) ** 2))
+    else:
+        raise ValueError("Unknown variogram model")
+
+    return np.where(h <= 0, 0.0, result)
+
+
+def calculate_metrics(observed, predicted):
+    observed = np.asarray(observed, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+
+    if observed.size == 0 or observed.shape != predicted.shape:
+        raise ValueError("Invalid validation arrays")
+
+    residuals = predicted - observed
+
+    mae = float(np.mean(np.abs(residuals)))
+    rmse = float(np.sqrt(np.mean(residuals ** 2)))
+    bias = float(np.mean(residuals))
+
+    total = float(np.sum((observed - np.mean(observed)) ** 2))
+    error = float(np.sum(residuals ** 2))
+
+    if total > 0:
+        r2 = 1.0 - error / total
+    else:
+        r2 = 1.0 if error <= 1e-24 else 0.0
+
+    return ValidationMetrics(
+        count=int(observed.size),
+        mae=mae,
+        rmse=rmse,
+        bias=bias,
+        r2=float(r2),
+    )
 
 
 class SimpleGeostat:
-
-    def __init__(self, random_seed: Optional[int] = None):
-        self.data: List[DataPoint] = []
-        self.kdtree: Optional[cKDTree] = None
-        self.data_array: Optional[np.ndarray] = None
+    def __init__(self, random_seed=None):
         self.random_seed = random_seed
+        self.rng = np.random.default_rng(random_seed)
+        self.data = []
+        self.data_array = np.empty((0, 3), dtype=float)
+        self.kdtree = None
 
-        if random_seed is not None:
-            random.seed(random_seed)
-            np.random.seed(random_seed)
+    def clear_data(self):
+        self.data.clear()
+        self.data_array = np.empty((0, 3), dtype=float)
+        self.kdtree = None
 
-    def load_csv(
-        self,
-        filename: str,
-        x_col: int = 0,
-        y_col: int = 1,
-        val_col: int = 2,
-        has_header: bool = True,
-        reset: bool = False,
-    ) -> None:
-        if x_col < 0 or y_col < 0 or val_col < 0:
-            raise ValueError("Column indexes must be non-negative")
+    def add_point(self, x, y, value):
+        values = (float(x), float(y), float(value))
 
-        if reset:
-            self.clear_data()
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("Coordinates and values must be finite")
 
-        try:
-            with open(filename, "r", encoding="utf-8", newline="") as file:
-                reader = csv.reader(file)
-
-                if has_header:
-                    try:
-                        next(reader)
-                    except StopIteration:
-                        pass
-
-                for row in reader:
-                    try:
-                        x = float(row[x_col])
-                        y = float(row[y_col])
-                        value = float(row[val_col])
-
-                        if not all(math.isfinite(v) for v in (x, y, value)):
-                            continue
-
-                        self.data.append(
-                            DataPoint(
-                                x=x,
-                                y=y,
-                                value=value,
-                            )
-                        )
-
-                    except (ValueError, IndexError):
-                        continue
-
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(f"File {filename} not found") from exc
-        except PermissionError as exc:
-            raise PermissionError(
-                f"Permission denied for file {filename}"
-            ) from exc
-
+        self.data.append(DataPoint(*values))
         self._build_spatial_index()
 
-    def _build_spatial_index(self) -> None:
+    def set_data(self, points, aggregate_duplicates=True):
+        cleaned = []
+
+        for point in points:
+            if isinstance(point, DataPoint):
+                x, y, value = point.x, point.y, point.value
+            else:
+                x, y, value = point
+
+            x = float(x)
+            y = float(y)
+            value = float(value)
+
+            if not all(math.isfinite(v) for v in (x, y, value)):
+                raise ValueError("Non-finite observation encountered")
+
+            cleaned.append(DataPoint(x, y, value))
+
+        if aggregate_duplicates:
+            grouped = defaultdict(list)
+
+            for point in cleaned:
+                grouped[(point.x, point.y)].append(point.value)
+
+            cleaned = [
+                DataPoint(x, y, float(np.mean(values)))
+                for (x, y), values in grouped.items()
+            ]
+
+        self.data = cleaned
+        self._build_spatial_index()
+
+    def _build_spatial_index(self):
         if not self.data:
+            self.data_array = np.empty((0, 3), dtype=float)
             self.kdtree = None
-            self.data_array = None
             return
 
-        self.data_array = np.array(
-            [[point.x, point.y, point.value] for point in self.data],
+        self.data_array = np.asarray(
+            [[p.x, p.y, p.value] for p in self.data],
             dtype=float,
         )
 
         self.kdtree = cKDTree(self.data_array[:, :2])
 
-    def save_csv(
+    def load_csv(
         self,
-        filename: str,
-        predictions: List[Tuple[Tuple[float, float], float]],
-    ) -> None:
-        try:
-            with open(filename, "w", encoding="utf-8", newline="") as file:
-                writer = csv.writer(file)
+        filename,
+        x_col=0,
+        y_col=1,
+        val_col=2,
+        has_header=True,
+        reset=True,
+        strict=False,
+        aggregate_duplicates=True,
+    ):
+        points = [] if reset else list(self.data)
+        skipped = 0
+
+        with open(filename, "r", encoding="utf-8-sig", newline="") as file:
+            reader = csv.reader(file)
+
+            if has_header:
+                next(reader, None)
+
+            for line_number, row in enumerate(
+                reader,
+                start=2 if has_header else 1,
+            ):
+                if not row or not any(cell.strip() for cell in row):
+                    continue
+
+                try:
+                    values = (
+                        float(row[x_col]),
+                        float(row[y_col]),
+                        float(row[val_col]),
+                    )
+
+                    if not all(math.isfinite(v) for v in values):
+                        raise ValueError("Non-finite value")
+
+                    points.append(DataPoint(*values))
+                except (ValueError, IndexError) as exc:
+                    skipped += 1
+
+                    if strict:
+                        raise ValueError(
+                            f"Invalid CSV row {line_number}: {exc}"
+                        ) from exc
+
+        self.set_data(points, aggregate_duplicates)
+        return len(self.data), skipped
+
+    def save_csv(self, filename, predictions, include_variance=False):
+        path = Path(filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        with path.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
+
+            if include_variance:
+                writer.writerow(["x", "y", "predicted", "variance"])
+            else:
                 writer.writerow(["x", "y", "predicted"])
 
-                for (x, y), prediction in predictions:
-                    writer.writerow([x, y, prediction])
+            count = 0
 
-        except PermissionError as exc:
-            raise PermissionError(
-                f"Permission denied for file {filename}"
-            ) from exc
+            for coordinates, result in predictions:
+                x, y = coordinates
 
-    def clear_data(self) -> None:
-        self.data = []
-        self.kdtree = None
-        self.data_array = None
+                if include_variance:
+                    value, variance = result
+                    writer.writerow([x, y, value, variance])
+                else:
+                    writer.writerow([x, y, result])
 
-    def create_grid(
-        self,
-        xmin: float,
-        xmax: float,
-        ymin: float,
-        ymax: float,
-        resolution: int,
-    ) -> Generator[Tuple[float, float], None, None]:
-        if not all(math.isfinite(v) for v in (xmin, xmax, ymin, ymax)):
-            raise ValueError("Grid bounds must be finite")
+                count += 1
 
-        if xmin >= xmax:
-            raise ValueError("xmin must be less than xmax")
+        return count
 
-        if ymin >= ymax:
-            raise ValueError("ymin must be less than ymax")
+    def _require_data(self):
+        if self.kdtree is None or len(self.data_array) == 0:
+            raise ValueError("No observations loaded")
 
-        if not isinstance(resolution, int):
-            raise TypeError("Resolution must be an integer")
+    def _neighbors(self, x, y, max_points=None):
+        self._require_data()
 
-        if resolution <= 0:
-            raise ValueError("Resolution must be positive")
+        n = len(self.data_array)
 
-        x_step = (xmax - xmin) / resolution
-        y_step = (ymax - ymin) / resolution
+        if max_points is None:
+            indices = np.arange(n)
+        else:
+            if max_points < 1:
+                raise ValueError("max_points must be positive")
 
-        for i in range(resolution + 1):
-            for j in range(resolution + 1):
-                x = xmin + i * x_step
-                y = ymin + j * y_step
-                yield x, y
+            k = min(int(max_points), n)
+            _, indices = self.kdtree.query([x, y], k=k)
+            indices = np.atleast_1d(indices).astype(int)
+
+        neighbors = self.data_array[indices]
+
+        distances = np.hypot(
+            neighbors[:, 0] - x,
+            neighbors[:, 1] - y,
+        )
+
+        return neighbors, distances
 
     def idw(
         self,
-        target_x: float,
-        target_y: float,
-        power: float = 2.0,
-        max_points: Optional[int] = None,
-        data_source: Optional[List[DataPoint]] = None,
-    ) -> float:
-        if not math.isfinite(target_x) or not math.isfinite(target_y):
-            raise ValueError("Target coordinates must be finite")
-
+        target_x,
+        target_y,
+        power=2.0,
+        max_points=None,
+        data_source=None,
+    ):
         if not math.isfinite(power) or power <= 0:
-            raise ValueError("Power must be positive and finite")
-
-        if max_points is not None:
-            if not isinstance(max_points, int):
-                raise TypeError("max_points must be an integer")
-
-            if max_points <= 0:
-                raise ValueError("max_points must be positive")
+            raise ValueError("IDW power must be positive and finite")
 
         if data_source is None:
-            if (
-                self.kdtree is None
-                or self.data_array is None
-                or len(self.data_array) == 0
-            ):
-                return 0.0
-
-            if max_points is not None:
-                k = min(max_points, len(self.data_array))
-
-                distances, indices = self.kdtree.query(
-                    [target_x, target_y],
-                    k=k,
-                )
-
-                distances = np.atleast_1d(distances).astype(float)
-                indices = np.atleast_1d(indices).astype(int)
-
-                valid = (
-                    np.isfinite(distances)
-                    & (indices >= 0)
-                    & (indices < len(self.data_array))
-                )
-
-                distances = distances[valid]
-                indices = indices[valid]
-
-                if len(indices) == 0:
-                    return 0.0
-
-                neighbors = self.data_array[indices]
-
-            else:
-                neighbors = self.data_array
-
-                distances = np.hypot(
-                    neighbors[:, 0] - target_x,
-                    neighbors[:, 1] - target_y,
-                )
-
-            zero_distance_mask = distances <= 1e-12
-
-            if np.any(zero_distance_mask):
-                return float(neighbors[zero_distance_mask][0, 2])
-
-            weights = 1.0 / np.power(distances, power)
-            total_weight = float(np.sum(weights))
-
-            if (
-                total_weight <= 0
-                or not math.isfinite(total_weight)
-            ):
-                return float(np.mean(neighbors[:, 2]))
-
-            weighted_sum = float(
-                np.sum(weights * neighbors[:, 2])
+            neighbors, distances = self._neighbors(
+                target_x,
+                target_y,
+                max_points,
             )
-
-            return weighted_sum / total_weight
-
-        if not data_source:
-            return 0.0
-
-        distances: List[Tuple[float, float]] = []
-
-        for point in data_source:
-            distance = math.hypot(
-                point.x - target_x,
-                point.y - target_y,
-            )
-
-            if distance <= 1e-12:
-                return float(point.value)
-
-            distances.append((distance, point.value))
-
-        if max_points is not None:
-            distances.sort(key=lambda item: item[0])
-            distances = distances[:max_points]
-
-        if not distances:
-            return 0.0
-
-        total_weight = 0.0
-        weighted_sum = 0.0
-
-        for distance, value in distances:
-            weight = 1.0 / (distance ** power)
-            total_weight += weight
-            weighted_sum += weight * value
-
-        if total_weight <= 0 or not math.isfinite(total_weight):
-            return sum(
-                point.value for point in data_source
-            ) / len(data_source)
-
-        return weighted_sum / total_weight
-
-    def _block_shape(
-        self,
-        xmin: float,
-        xmax: float,
-        ymin: float,
-        ymax: float,
-        block_size: float,
-    ) -> Tuple[int, int]:
-        width = xmax - xmin
-        height = ymax - ymin
-
-        n_blocks_x = max(
-            1,
-            int(math.ceil(width / block_size)),
-        )
-
-        n_blocks_y = max(
-            1,
-            int(math.ceil(height / block_size)),
-        )
-
-        return n_blocks_x, n_blocks_y
-
-    def _block_index(
-        self,
-        x: float,
-        y: float,
-        xmin: float,
-        ymin: float,
-        block_size: float,
-        n_blocks_x: int,
-        n_blocks_y: int,
-    ) -> Tuple[int, int]:
-        block_x = int((x - xmin) // block_size)
-        block_y = int((y - ymin) // block_size)
-
-        block_x = max(
-            0,
-            min(block_x, n_blocks_x - 1),
-        )
-
-        block_y = max(
-            0,
-            min(block_y, n_blocks_y - 1),
-        )
-
-        return block_x, block_y
-
-    def block_average(
-        self,
-        xmin: float,
-        xmax: float,
-        ymin: float,
-        ymax: float,
-        block_size: float = 10.0,
-    ) -> Dict[Tuple[int, int], float]:
-        if not math.isfinite(block_size) or block_size <= 0:
-            raise ValueError(
-                "Block size must be positive and finite"
-            )
-
-        if xmin >= xmax:
-            raise ValueError("xmin must be less than xmax")
-
-        if ymin >= ymax:
-            raise ValueError("ymin must be less than ymax")
-
-        n_blocks_x, n_blocks_y = self._block_shape(
-            xmin,
-            xmax,
-            ymin,
-            ymax,
-            block_size,
-        )
-
-        blocks: Dict[Tuple[int, int], List[float]] = defaultdict(list)
-
-        for point in self.data:
-            if (
-                xmin <= point.x <= xmax
-                and ymin <= point.y <= ymax
-            ):
-                block = self._block_index(
-                    point.x,
-                    point.y,
-                    xmin,
-                    ymin,
-                    block_size,
-                    n_blocks_x,
-                    n_blocks_y,
-                )
-
-                blocks[block].append(point.value)
-
-        return {
-            block: sum(values) / len(values)
-            for block, values in blocks.items()
-        }
-
-    def experimental_variogram(
-        self,
-        max_lag: float,
-        n_bins: int = 20,
-    ) -> Tuple[List[float], List[float]]:
-        if not math.isfinite(max_lag) or max_lag <= 0:
-            raise ValueError(
-                "max_lag must be positive and finite"
-            )
-
-        if not isinstance(n_bins, int):
-            raise TypeError("n_bins must be an integer")
-
-        if n_bins <= 0:
-            raise ValueError("n_bins must be positive")
-
-        if len(self.data) < 2:
-            return [], []
-
-        points_array = np.array(
-            [
-                [point.x, point.y, point.value]
-                for point in self.data
-            ],
-            dtype=float,
-        )
-
-        coords = points_array[:, :2]
-
-        tree = cKDTree(coords)
-        pairs = tree.query_pairs(r=max_lag)
-
-        if not pairs:
-            return [], []
-
-        bin_width = max_lag / n_bins
-
-        semivariance_sums = np.zeros(n_bins, dtype=float)
-        bin_counts = np.zeros(n_bins, dtype=int)
-
-        for i, j in pairs:
-            dx = points_array[i, 0] - points_array[j, 0]
-            dy = points_array[i, 1] - points_array[j, 1]
-
-            distance = math.hypot(dx, dy)
-
-            value_difference = (
-                points_array[i, 2]
-                - points_array[j, 2]
-            )
-
-            semivariance = 0.5 * value_difference ** 2
-
-            bin_index = min(
-                int(distance / bin_width),
-                n_bins - 1,
-            )
-
-            semivariance_sums[bin_index] += semivariance
-            bin_counts[bin_index] += 1
-
-        lag_centers: List[float] = []
-        gamma: List[float] = []
-
-        for i in range(n_bins):
-            if bin_counts[i] == 0:
-                continue
-
-            lag_centers.append(
-                (i + 0.5) * bin_width
-            )
-
-            gamma.append(
-                float(
-                    semivariance_sums[i]
-                    / bin_counts[i]
-                )
-            )
-
-        return lag_centers, gamma
-
-    def _spherical_variogram(
-        self,
-        h: float,
-        nugget: float,
-        sill: float,
-        range_param: float,
-    ) -> float:
-        if h <= 0:
-            return 0.0
-
-        if range_param <= 0:
-            return nugget + sill
-
-        if h < range_param:
-            ratio = h / range_param
-
-            return (
-                nugget
-                + sill
-                * (
-                    1.5 * ratio
-                    - 0.5 * ratio ** 3
-                )
-            )
-
-        return nugget + sill
-
-    def _exponential_variogram(
-        self,
-        h: float,
-        nugget: float,
-        sill: float,
-        range_param: float,
-    ) -> float:
-        if h <= 0:
-            return 0.0
-
-        if range_param <= 0:
-            return nugget + sill
-
-        return (
-            nugget
-            + sill
-            * (
-                1.0
-                - math.exp(
-                    -3.0 * h / range_param
-                )
-            )
-        )
-
-    def _gaussian_variogram(
-        self,
-        h: float,
-        nugget: float,
-        sill: float,
-        range_param: float,
-    ) -> float:
-        if h <= 0:
-            return 0.0
-
-        if range_param <= 0:
-            return nugget + sill
-
-        ratio = h / range_param
-
-        return (
-            nugget
-            + sill
-            * (
-                1.0
-                - math.exp(
-                    -3.0 * ratio ** 2
-                )
-            )
-        )
-
-    def _variogram_array(
-        self,
-        distances: np.ndarray,
-        model: VariogramModel,
-    ) -> np.ndarray:
-        distances = np.asarray(
-            distances,
-            dtype=float,
-        )
-
-        result = np.zeros_like(
-            distances,
-            dtype=float,
-        )
-
-        positive_mask = distances > 0
-
-        if not np.any(positive_mask):
-            return result
-
-        h = distances[positive_mask]
-
-        range_param = max(
-            model.range_param,
-            1e-12,
-        )
-
-        if model.model_type == "spherical":
-            ratios = h / range_param
-
-            values = np.full(
-                h.shape,
-                model.nugget + model.sill,
+        else:
+            source = np.asarray(
+                [
+                    [p.x, p.y, p.value]
+                    if isinstance(p, DataPoint)
+                    else p
+                    for p in data_source
+                ],
                 dtype=float,
             )
 
-            within_range = h < range_param
+            if source.size == 0:
+                raise ValueError("Empty interpolation dataset")
 
-            ratio = ratios[within_range]
+            source = source.reshape(-1, 3)
 
-            values[within_range] = (
-                model.nugget
-                + model.sill
-                * (
-                    1.5 * ratio
-                    - 0.5 * ratio ** 3
+            distances = np.hypot(
+                source[:, 0] - target_x,
+                source[:, 1] - target_y,
+            )
+
+            if max_points is not None:
+                if max_points < 1:
+                    raise ValueError("max_points must be positive")
+
+                indices = np.argsort(distances)[:max_points]
+                source = source[indices]
+                distances = distances[indices]
+
+            neighbors = source
+
+        exact = np.flatnonzero(distances <= 1e-12)
+
+        if exact.size:
+            return float(np.mean(neighbors[exact, 2]))
+
+        scaled = distances / np.min(distances)
+        weights = np.power(scaled, -power)
+
+        weight_sum = float(np.sum(weights))
+
+        if not math.isfinite(weight_sum) or weight_sum <= 0:
+            raise ArithmeticError("Invalid IDW weights")
+
+        return float(
+            np.dot(weights, neighbors[:, 2]) / weight_sum
+        )
+
+    def create_grid(
+        self,
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        resolution,
+    ):
+        if not all(
+            math.isfinite(v)
+            for v in (xmin, xmax, ymin, ymax)
+        ):
+            raise ValueError("Grid bounds must be finite")
+
+        if xmin >= xmax or ymin >= ymax:
+            raise ValueError("Invalid grid bounds")
+
+        if resolution < 1:
+            raise ValueError("Resolution must be positive")
+
+        for x in np.linspace(xmin, xmax, resolution + 1):
+            for y in np.linspace(ymin, ymax, resolution + 1):
+                yield float(x), float(y)
+
+    def experimental_variogram(
+        self,
+        max_lag,
+        n_bins=20,
+        max_pairs=None,
+    ):
+        self._require_data()
+
+        if max_lag <= 0 or n_bins < 1:
+            raise ValueError("Invalid variogram configuration")
+
+        if len(self.data_array) < 2:
+            return VariogramResult(
+                np.array([]),
+                np.array([]),
+                np.array([], dtype=int),
+            )
+
+        pairs = np.asarray(
+            list(self.kdtree.query_pairs(max_lag)),
+            dtype=int,
+        )
+
+        if pairs.size == 0:
+            return VariogramResult(
+                np.array([]),
+                np.array([]),
+                np.array([], dtype=int),
+            )
+
+        pairs = pairs.reshape(-1, 2)
+
+        if max_pairs is not None:
+            if max_pairs < 1:
+                raise ValueError("max_pairs must be positive")
+
+            if len(pairs) > max_pairs:
+                selected = self.rng.choice(
+                    len(pairs),
+                    size=max_pairs,
+                    replace=False,
                 )
-            )
+                pairs = pairs[selected]
 
-        elif model.model_type == "exponential":
-            values = (
-                model.nugget
-                + model.sill
-                * (
-                    1.0
-                    - np.exp(
-                        -3.0 * h / range_param
-                    )
-                )
-            )
+        first = self.data_array[pairs[:, 0]]
+        second = self.data_array[pairs[:, 1]]
 
-        elif model.model_type == "gaussian":
-            values = (
-                model.nugget
-                + model.sill
-                * (
-                    1.0
-                    - np.exp(
-                        -3.0
-                        * (h / range_param) ** 2
-                    )
-                )
-            )
+        distances = np.linalg.norm(
+            first[:, :2] - second[:, :2],
+            axis=1,
+        )
 
-        else:
-            raise ValueError(
-                f"Unknown model type: {model.model_type}"
-            )
+        semivariances = 0.5 * (
+            first[:, 2] - second[:, 2]
+        ) ** 2
 
-        result[positive_mask] = values
+        edges = np.linspace(0, max_lag, n_bins + 1)
 
-        return result
+        indices = np.searchsorted(
+            edges,
+            distances,
+            side="right",
+        ) - 1
+
+        indices = np.clip(indices, 0, n_bins - 1)
+
+        counts = np.bincount(indices, minlength=n_bins)
+
+        sums = np.bincount(
+            indices,
+            weights=semivariances,
+            minlength=n_bins,
+        )
+
+        distance_sums = np.bincount(
+            indices,
+            weights=distances,
+            minlength=n_bins,
+        )
+
+        valid = counts > 0
+
+        return VariogramResult(
+            lags=distance_sums[valid] / counts[valid],
+            semivariance=sums[valid] / counts[valid],
+            counts=counts[valid],
+        )
 
     def fit_variogram_model(
         self,
-        lags: List[float],
-        gamma: List[float],
-        model_type: str = "spherical",
-    ) -> VariogramModel:
-        valid_models = {
-            "spherical",
-            "exponential",
-            "gaussian",
-        }
+        lags,
+        gamma,
+        model_type="spherical",
+        counts=None,
+    ):
+        if model_type not in MODELS:
+            raise ValueError("Unknown variogram model")
 
-        if model_type not in valid_models:
-            raise ValueError(
-                f"Unknown model type: {model_type}"
-            )
+        lags = np.asarray(lags, dtype=float)
+        gamma = np.asarray(gamma, dtype=float)
 
-        if len(lags) != len(gamma):
-            raise ValueError(
-                "lags and gamma must have equal lengths"
-            )
+        if lags.shape != gamma.shape:
+            raise ValueError("Variogram arrays must have equal shapes")
 
-        if len(lags) < 3:
-            return VariogramModel(
-                nugget=0.0,
-                sill=1.0,
-                range_param=10.0,
-                model_type=model_type,
-            )
+        if lags.ndim != 1 or len(lags) < 3:
+            raise ValueError("At least three lag bins are required")
 
-        lags_array = np.asarray(
-            lags,
-            dtype=float,
-        )
+        if not np.all(np.isfinite(lags)):
+            raise ValueError("Invalid lag distances")
 
-        gamma_array = np.asarray(
-            gamma,
-            dtype=float,
-        )
+        if not np.all(np.isfinite(gamma)):
+            raise ValueError("Invalid semivariances")
 
-        if not np.all(np.isfinite(lags_array)):
-            raise ValueError(
-                "lags must contain only finite values"
-            )
+        if np.any(lags <= 0) or np.any(gamma < 0):
+            raise ValueError("Invalid variogram observations")
 
-        if not np.all(np.isfinite(gamma_array)):
-            raise ValueError(
-                "gamma must contain only finite values"
-            )
+        if counts is None:
+            sigma = None
+        else:
+            counts = np.asarray(counts, dtype=float)
 
-        if np.any(lags_array < 0):
-            raise ValueError(
-                "lags cannot contain negative values"
-            )
+            if counts.shape != lags.shape:
+                raise ValueError("Invalid variogram bin counts")
 
-        if np.any(gamma_array < 0):
-            raise ValueError(
-                "gamma cannot contain negative values"
-            )
+            if np.any(counts <= 0):
+                raise ValueError("Bin counts must be positive")
 
-        nugget_initial = max(
-            0.0,
-            float(gamma_array[0]),
-        )
+            sigma = 1.0 / np.sqrt(counts)
 
+        nugget_initial = max(0.0, float(np.min(gamma)))
+        total_initial = max(float(np.max(gamma)), 1e-10)
         sill_initial = max(
-            0.01,
-            float(gamma_array[-1]) - nugget_initial,
+            total_initial - nugget_initial,
+            1e-10,
         )
 
         range_initial = max(
-            0.1,
-            float(np.max(lags_array)) * 0.5,
+            float(np.max(lags)) * 0.5,
+            1e-8,
         )
 
-        if model_type == "spherical":
-
-            def model_func(
-                h: np.ndarray,
-                nugget: float,
-                sill: float,
-                range_param: float,
-            ) -> np.ndarray:
-                h = np.asarray(h, dtype=float)
-
-                result = np.zeros_like(
-                    h,
-                    dtype=float,
-                )
-
-                positive = h > 0
-
-                if not np.any(positive):
-                    return result
-
-                range_safe = max(
-                    range_param,
-                    1e-12,
-                )
-
-                positive_h = h[positive]
-                ratios = positive_h / range_safe
-
-                values = np.full(
-                    positive_h.shape,
-                    nugget + sill,
-                    dtype=float,
-                )
-
-                inside = positive_h < range_safe
-
-                ratio = ratios[inside]
-
-                values[inside] = (
-                    nugget
-                    + sill
-                    * (
-                        1.5 * ratio
-                        - 0.5 * ratio ** 3
-                    )
-                )
-
-                result[positive] = values
-
-                return result
-
-        elif model_type == "exponential":
-
-            def model_func(
-                h: np.ndarray,
-                nugget: float,
-                sill: float,
-                range_param: float,
-            ) -> np.ndarray:
-                h = np.asarray(h, dtype=float)
-
-                result = np.zeros_like(
-                    h,
-                    dtype=float,
-                )
-
-                positive = h > 0
-
-                range_safe = max(
-                    range_param,
-                    1e-12,
-                )
-
-                result[positive] = (
-                    nugget
-                    + sill
-                    * (
-                        1.0
-                        - np.exp(
-                            -3.0
-                            * h[positive]
-                            / range_safe
-                        )
-                    )
-                )
-
-                return result
-
-        else:
-
-            def model_func(
-                h: np.ndarray,
-                nugget: float,
-                sill: float,
-                range_param: float,
-            ) -> np.ndarray:
-                h = np.asarray(h, dtype=float)
-
-                result = np.zeros_like(
-                    h,
-                    dtype=float,
-                )
-
-                positive = h > 0
-
-                range_safe = max(
-                    range_param,
-                    1e-12,
-                )
-
-                result[positive] = (
-                    nugget
-                    + sill
-                    * (
-                        1.0
-                        - np.exp(
-                            -3.0
-                            * (
-                                h[positive]
-                                / range_safe
-                            ) ** 2
-                        )
-                    )
-                )
-
-                return result
+        def fitted_function(h, nugget, sill, range_param):
+            model = VariogramModel(
+                nugget,
+                sill,
+                range_param,
+                model_type,
+            )
+            return variogram_function(h, model)
 
         try:
             parameters, _ = curve_fit(
-                model_func,
-                lags_array,
-                gamma_array,
+                fitted_function,
+                lags,
+                gamma,
                 p0=[
                     nugget_initial,
                     sill_initial,
                     range_initial,
                 ],
                 bounds=(
-                    [0.0, 0.0, 0.01],
+                    [0.0, 0.0, 1e-10],
                     [np.inf, np.inf, np.inf],
                 ),
-                maxfev=10000,
+                sigma=sigma,
+                maxfev=20000,
             )
-
-            nugget, sill, range_param = parameters
 
             return VariogramModel(
-                nugget=max(
-                    0.0,
-                    float(nugget),
-                ),
-                sill=max(
-                    0.01,
-                    float(sill),
-                ),
-                range_param=max(
-                    0.1,
-                    float(range_param),
-                ),
+                nugget=float(parameters[0]),
+                sill=float(parameters[1]),
+                range_param=float(parameters[2]),
                 model_type=model_type,
             )
-
-        except (
-            RuntimeError,
-            ValueError,
-            FloatingPointError,
-        ):
+        except (RuntimeError, ValueError, FloatingPointError):
             return VariogramModel(
                 nugget=nugget_initial,
                 sill=sill_initial,
@@ -868,1021 +573,732 @@ class SimpleGeostat:
                 model_type=model_type,
             )
 
-    def _variogram_value(
+    def fit_from_data(
         self,
-        h: float,
-        model: VariogramModel,
-    ) -> float:
-        if model.model_type == "spherical":
-            return self._spherical_variogram(
-                h,
-                model.nugget,
-                model.sill,
-                model.range_param,
-            )
+        model_type="spherical",
+        max_lag=None,
+        n_bins=15,
+        max_pairs=100000,
+    ):
+        self._require_data()
 
-        if model.model_type == "exponential":
-            return self._exponential_variogram(
-                h,
-                model.nugget,
-                model.sill,
-                model.range_param,
-            )
+        coordinates = self.data_array[:, :2]
+        span = np.ptp(coordinates, axis=0)
+        diagonal = float(np.linalg.norm(span))
 
-        if model.model_type == "gaussian":
-            return self._gaussian_variogram(
-                h,
-                model.nugget,
-                model.sill,
-                model.range_param,
-            )
+        if diagonal <= 0:
+            raise ValueError("Observations have no spatial extent")
 
-        raise ValueError(
-            f"Unknown model type: {model.model_type}"
+        if max_lag is None:
+            max_lag = diagonal * 0.5
+
+        experimental = self.experimental_variogram(
+            max_lag,
+            n_bins,
+            max_pairs,
         )
+
+        model = self.fit_variogram_model(
+            experimental.lags,
+            experimental.semivariance,
+            model_type,
+            experimental.counts,
+        )
+
+        return model, experimental
 
     def ordinary_kriging(
         self,
-        target_x: float,
-        target_y: float,
-        variogram_model: VariogramModel,
-        max_points: int = 20,
-    ) -> Tuple[float, float]:
-        if not math.isfinite(target_x) or not math.isfinite(target_y):
-            raise ValueError(
-                "Target coordinates must be finite"
-            )
+        target_x,
+        target_y,
+        variogram_model,
+        max_points=20,
+        regularization=1e-10,
+    ):
+        if max_points < 1:
+            raise ValueError("max_points must be positive")
 
-        if not isinstance(max_points, int):
-            raise TypeError(
-                "max_points must be an integer"
-            )
+        if regularization < 0:
+            raise ValueError("Regularization must be nonnegative")
 
-        if max_points <= 0:
-            raise ValueError(
-                "max_points must be positive"
-            )
-
-        if variogram_model.model_type not in {
-            "spherical",
-            "exponential",
-            "gaussian",
-        }:
-            raise ValueError(
-                f"Unknown model type: "
-                f"{variogram_model.model_type}"
-            )
-
-        if (
-            self.kdtree is None
-            or self.data_array is None
-            or len(self.data_array) == 0
-        ):
-            return (
-                0.0,
-                variogram_model.nugget
-                + variogram_model.sill,
-            )
-
-        n_total = len(self.data_array)
-        k = min(max_points, n_total)
-
-        distances, indices = self.kdtree.query(
-            [target_x, target_y],
-            k=k,
+        neighbors, distances = self._neighbors(
+            target_x,
+            target_y,
+            max_points,
         )
 
-        distances = np.atleast_1d(
-            distances
-        ).astype(float)
+        exact = np.flatnonzero(distances <= 1e-12)
 
-        indices = np.atleast_1d(
-            indices
-        ).astype(int)
+        if exact.size:
+            return float(
+                np.mean(neighbors[exact, 2])
+            ), 0.0
 
-        valid = (
-            np.isfinite(distances)
-            & (indices >= 0)
-            & (indices < n_total)
-        )
+        n = len(neighbors)
 
-        distances = distances[valid]
-        indices = indices[valid]
-
-        if len(indices) == 0:
+        if n == 1:
             return (
-                0.0,
-                variogram_model.nugget
-                + variogram_model.sill,
-            )
-
-        zero_distance_mask = distances <= 1e-12
-
-        if np.any(zero_distance_mask):
-            zero_index = indices[
-                zero_distance_mask
-            ][0]
-
-            return (
+                float(neighbors[0, 2]),
                 float(
-                    self.data_array[
-                        zero_index,
-                        2,
-                    ]
-                ),
-                0.0,
+                    variogram_function(
+                        distances[0],
+                        variogram_model,
+                    )
+                ) * 2.0,
             )
-
-        neighbors = self.data_array[indices]
-        n_neighbors = len(neighbors)
 
         coordinates = neighbors[:, :2]
 
-        coordinate_differences = (
-            coordinates[:, np.newaxis, :]
-            - coordinates[np.newaxis, :, :]
+        differences = (
+            coordinates[:, None, :]
+            - coordinates[None, :, :]
         )
 
-        pairwise_distances = np.linalg.norm(
-            coordinate_differences,
+        pair_distances = np.linalg.norm(
+            differences,
             axis=2,
         )
 
-        gamma_matrix = self._variogram_array(
-            pairwise_distances,
+        gamma_matrix = variogram_function(
+            pair_distances,
             variogram_model,
         )
 
-        np.fill_diagonal(
-            gamma_matrix,
+        np.fill_diagonal(gamma_matrix, 0.0)
+
+        rhs = variogram_function(
+            distances,
+            variogram_model,
+        )
+
+        system = np.zeros((n + 1, n + 1), dtype=float)
+
+        system[:n, :n] = gamma_matrix
+        system[:n, n] = 1.0
+        system[n, :n] = 1.0
+
+        target = np.empty(n + 1, dtype=float)
+        target[:n] = rhs
+        target[n] = 1.0
+
+        scale = max(
+            variogram_model.total_sill,
+            1.0,
+        )
+
+        attempts = (
             0.0,
+            regularization * scale,
+            max(regularization, 1e-8) * scale,
+            1e-6 * scale,
         )
 
-        matrix = np.zeros(
-            (
-                n_neighbors + 1,
-                n_neighbors + 1,
-            ),
-            dtype=float,
-        )
+        solution = None
 
-        matrix[
-            :n_neighbors,
-            :n_neighbors,
-        ] = gamma_matrix
+        for adjustment in attempts:
+            candidate = system.copy()
 
-        matrix[
-            :n_neighbors,
-            n_neighbors,
-        ] = 1.0
-
-        matrix[
-            n_neighbors,
-            :n_neighbors,
-        ] = 1.0
-
-        vector = np.zeros(
-            n_neighbors + 1,
-            dtype=float,
-        )
-
-        vector[:n_neighbors] = (
-            self._variogram_array(
-                distances,
-                variogram_model,
-            )
-        )
-
-        vector[n_neighbors] = 1.0
-
-        try:
-            solution = np.linalg.solve(
-                matrix,
-                vector,
-            )
-
-        except np.linalg.LinAlgError:
-            regularized = matrix.copy()
-
-            regularized[
-                :n_neighbors,
-                :n_neighbors,
-            ] += (
-                np.eye(n_neighbors)
-                * 1e-8
-            )
+            if adjustment > 0:
+                candidate[:n, :n] += (
+                    np.eye(n) * adjustment
+                )
 
             try:
-                solution = np.linalg.solve(
-                    regularized,
-                    vector,
+                candidate_solution = np.linalg.solve(
+                    candidate,
+                    target,
                 )
 
+                if np.all(np.isfinite(candidate_solution)):
+                    solution = candidate_solution
+                    break
             except np.linalg.LinAlgError:
-                kriging_weights = (
-                    np.ones(
-                        n_neighbors,
-                        dtype=float,
-                    )
-                    / n_neighbors
-                )
+                continue
 
-                estimated_value = float(
-                    np.sum(
-                        kriging_weights
-                        * neighbors[:, 2]
-                    )
-                )
-
-                variance = (
-                    variogram_model.nugget
-                    + variogram_model.sill
-                )
-
-                return (
-                    estimated_value,
-                    float(variance),
-                )
-
-        kriging_weights = solution[
-            :n_neighbors
-        ]
-
-        lagrange_multiplier = float(
-            solution[n_neighbors]
-        )
-
-        estimated_value = float(
-            np.sum(
-                kriging_weights
-                * neighbors[:, 2]
+        if solution is None:
+            raise np.linalg.LinAlgError(
+                "Unable to solve kriging system"
             )
+
+        weights = solution[:n]
+        multiplier = solution[n]
+
+        prediction = float(
+            np.dot(weights, neighbors[:, 2])
         )
 
         variance = float(
-            np.sum(
-                kriging_weights
-                * vector[:n_neighbors]
-            )
-            + lagrange_multiplier
+            np.dot(weights, rhs) + multiplier
         )
 
-        if not math.isfinite(variance):
-            variance = (
-                variogram_model.nugget
-                + variogram_model.sill
-            )
+        return prediction, max(0.0, variance)
 
-        return (
-            estimated_value,
-            max(0.0, variance),
-        )
-
-    def _validate_cross_validation(
+    def block_average(
         self,
-        k_folds: int,
-    ) -> int:
-        if len(self.data) < 2:
-            raise ValueError(
-                "At least two data points are required "
-                "for cross-validation"
-            )
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        block_size=10.0,
+    ):
+        if block_size <= 0:
+            raise ValueError("Block size must be positive")
 
-        if not isinstance(k_folds, int):
-            raise TypeError(
-                "k_folds must be an integer"
-            )
+        if xmin >= xmax or ymin >= ymax:
+            raise ValueError("Invalid block boundaries")
 
-        if k_folds < 2:
-            raise ValueError(
-                "k_folds must be at least 2"
-            )
+        blocks = defaultdict(list)
 
-        return min(
-            k_folds,
-            len(self.data),
-        )
+        nx = max(1, math.ceil((xmax - xmin) / block_size))
+        ny = max(1, math.ceil((ymax - ymin) / block_size))
 
-    def _shuffled_data(
-        self,
-    ) -> List[DataPoint]:
-        shuffled_data = self.data[:]
-
-        if self.random_seed is not None:
-            rng = random.Random(
-                self.random_seed
-            )
-            rng.shuffle(shuffled_data)
-        else:
-            random.shuffle(shuffled_data)
-
-        return shuffled_data
-
-    def _fold_ranges(
-        self,
-        data_length: int,
-        k_folds: int,
-    ) -> List[Tuple[int, int]]:
-        base_size = data_length // k_folds
-        remainder = data_length % k_folds
-
-        ranges: List[Tuple[int, int]] = []
-        start = 0
-
-        for fold in range(k_folds):
-            size = (
-                base_size
-                + (1 if fold < remainder else 0)
-            )
-
-            end = start + size
-            ranges.append((start, end))
-            start = end
-
-        return ranges
-
-    def cross_validate_idw(
-        self,
-        power: float = 2.0,
-        k_folds: int = 5,
-        max_points: Optional[int] = None,
-    ) -> float:
-        if not math.isfinite(power) or power <= 0:
-            raise ValueError(
-                "Power must be positive and finite"
-            )
-
-        if max_points is not None:
-            if not isinstance(max_points, int):
-                raise TypeError(
-                    "max_points must be an integer"
-                )
-
-            if max_points <= 0:
-                raise ValueError(
-                    "max_points must be positive"
-                )
-
-        k_folds = self._validate_cross_validation(
-            k_folds
-        )
-
-        shuffled_data = self._shuffled_data()
-
-        errors: List[float] = []
-
-        for start, end in self._fold_ranges(
-            len(shuffled_data),
-            k_folds,
-        ):
-            test_set = shuffled_data[
-                start:end
-            ]
-
-            train_set = (
-                shuffled_data[:start]
-                + shuffled_data[end:]
-            )
-
-            if not train_set:
-                continue
-
-            for point in test_set:
-                predicted = self.idw(
-                    point.x,
-                    point.y,
-                    power=power,
-                    max_points=max_points,
-                    data_source=train_set,
-                )
-
-                error = (
-                    point.value
-                    - predicted
-                ) ** 2
-
-                errors.append(error)
-
-        if not errors:
-            raise ValueError(
-                "Cross-validation produced no predictions"
-            )
-
-        return math.sqrt(
-            sum(errors) / len(errors)
-        )
-
-    def cross_validate_kriging(
-        self,
-        variogram_model: VariogramModel,
-        k_folds: int = 5,
-        max_points: int = 20,
-        refit_variogram: bool = False,
-    ) -> float:
-        if not isinstance(max_points, int):
-            raise TypeError(
-                "max_points must be an integer"
-            )
-
-        if max_points <= 0:
-            raise ValueError(
-                "max_points must be positive"
-            )
-
-        k_folds = self._validate_cross_validation(
-            k_folds
-        )
-
-        shuffled_data = self._shuffled_data()
-
-        errors: List[float] = []
-
-        for start, end in self._fold_ranges(
-            len(shuffled_data),
-            k_folds,
-        ):
-            test_set = shuffled_data[
-                start:end
-            ]
-
-            train_set = (
-                shuffled_data[:start]
-                + shuffled_data[end:]
-            )
-
-            if not train_set:
-                continue
-
-            temp_geo = SimpleGeostat(
-                random_seed=self.random_seed
-            )
-
-            temp_geo.data = train_set[:]
-            temp_geo._build_spatial_index()
-
-            current_model = variogram_model
-
-            if (
-                refit_variogram
-                and len(train_set) >= 3
+        for point in self.data:
+            if not (
+                xmin <= point.x <= xmax
+                and ymin <= point.y <= ymax
             ):
-                statistics = (
-                    temp_geo.statistics_summary()
-                )
+                continue
 
-                x_range = (
-                    statistics["x_range_max"]
-                    - statistics["x_range_min"]
-                )
-
-                y_range = (
-                    statistics["y_range_max"]
-                    - statistics["y_range_min"]
-                )
-
-                domain_size = max(
-                    x_range,
-                    y_range,
-                )
-
-                if domain_size > 0:
-                    max_lag = (
-                        domain_size * 0.5
-                    )
-
-                    lags, gamma = (
-                        temp_geo.experimental_variogram(
-                            max_lag=max_lag,
-                            n_bins=15,
-                        )
-                    )
-
-                    if (
-                        len(lags) >= 3
-                        and len(gamma) >= 3
-                    ):
-                        current_model = (
-                            temp_geo.fit_variogram_model(
-                                lags,
-                                gamma,
-                                model_type=(
-                                    variogram_model
-                                    .model_type
-                                ),
-                            )
-                        )
-
-            for point in test_set:
-                predicted, _ = (
-                    temp_geo.ordinary_kriging(
-                        point.x,
-                        point.y,
-                        current_model,
-                        max_points=max_points,
-                    )
-                )
-
-                error = (
-                    point.value
-                    - predicted
-                ) ** 2
-
-                errors.append(error)
-
-        if not errors:
-            raise ValueError(
-                "Cross-validation produced no predictions"
+            bx = min(
+                int((point.x - xmin) / block_size),
+                nx - 1,
             )
 
-        return math.sqrt(
-            sum(errors) / len(errors)
-        )
+            by = min(
+                int((point.y - ymin) / block_size),
+                ny - 1,
+            )
 
-    def statistics_summary(
-        self,
-    ) -> Dict[str, float]:
-        if not self.data:
-            return {}
+            blocks[(bx, by)].append(point.value)
 
-        values = np.array(
-            [
-                point.value
-                for point in self.data
-            ],
-            dtype=float,
-        )
+        result = {}
 
-        x_coordinates = np.array(
-            [
-                point.x
-                for point in self.data
-            ],
-            dtype=float,
-        )
+        for (bx, by), values in blocks.items():
+            center_x = min(
+                xmin + (bx + 0.5) * block_size,
+                xmax,
+            )
 
-        y_coordinates = np.array(
-            [
-                point.y
-                for point in self.data
-            ],
-            dtype=float,
-        )
+            center_y = min(
+                ymin + (by + 0.5) * block_size,
+                ymax,
+            )
 
-        return {
-            "n_points": float(len(self.data)),
-            "mean": float(np.mean(values)),
-            "variance": float(
-                np.var(values, ddof=0)
-            ),
-            "std_dev": float(
-                np.std(values, ddof=0)
-            ),
-            "min": float(np.min(values)),
-            "max": float(np.max(values)),
-            "x_range_min": float(
-                np.min(x_coordinates)
-            ),
-            "x_range_max": float(
-                np.max(x_coordinates)
-            ),
-            "y_range_min": float(
-                np.min(y_coordinates)
-            ),
-            "y_range_max": float(
-                np.max(y_coordinates)
-            ),
-        }
+            result[(center_x, center_y)] = float(
+                np.mean(values)
+            )
+
+        return result
 
     def predict_grid_idw(
         self,
-        xmin: float,
-        xmax: float,
-        ymin: float,
-        ymax: float,
-        resolution: int,
-        power: float = 2.0,
-        max_points: Optional[int] = None,
-        verbose: bool = False,
-    ) -> List[
-        Tuple[
-            Tuple[float, float],
-            float,
-        ]
-    ]:
-        predictions: List[
-            Tuple[
-                Tuple[float, float],
-                float,
-            ]
-        ] = []
-
-        total = (resolution + 1) ** 2
-
-        for index, (x, y) in enumerate(
-            self.create_grid(
-                xmin,
-                xmax,
-                ymin,
-                ymax,
-                resolution,
-            )
-        ):
-            if (
-                verbose
-                and index
-                % max(
-                    1,
-                    total // 10,
-                )
-                == 0
-            ):
-                print(
-                    f"Progress: {index}/{total}"
-                )
-
-            prediction = self.idw(
-                x,
-                y,
-                power=power,
-                max_points=max_points,
-            )
-
-            predictions.append(
-                (
-                    (x, y),
-                    prediction,
-                )
-            )
-
-        return predictions
-
-    def predict_grid_kriging(
-        self,
-        xmin: float,
-        xmax: float,
-        ymin: float,
-        ymax: float,
-        resolution: int,
-        variogram_model: VariogramModel,
-        max_points: int = 20,
-        verbose: bool = False,
-    ) -> List[
-        Tuple[
-            Tuple[float, float],
-            Tuple[float, float],
-        ]
-    ]:
-        predictions: List[
-            Tuple[
-                Tuple[float, float],
-                Tuple[float, float],
-            ]
-        ] = []
-
-        total = (resolution + 1) ** 2
-
-        for index, (x, y) in enumerate(
-            self.create_grid(
-                xmin,
-                xmax,
-                ymin,
-                ymax,
-                resolution,
-            )
-        ):
-            if (
-                verbose
-                and index
-                % max(
-                    1,
-                    total // 10,
-                )
-                == 0
-            ):
-                print(
-                    f"Progress: {index}/{total}"
-                )
-
-            value, variance = (
-                self.ordinary_kriging(
-                    x,
-                    y,
-                    variogram_model,
-                    max_points=max_points,
-                )
-            )
-
-            predictions.append(
-                (
-                    (x, y),
-                    (value, variance),
-                )
-            )
-
-        return predictions
-
-    def predict_grid_block(
-        self,
-        xmin: float,
-        xmax: float,
-        ymin: float,
-        ymax: float,
-        resolution: int,
-        block_size: float = 10.0,
-    ) -> List[
-        Tuple[
-            Tuple[float, float],
-            float,
-        ]
-    ]:
-        if not math.isfinite(block_size) or block_size <= 0:
-            raise ValueError(
-                "Block size must be positive and finite"
-            )
-
-        grid_points = list(
-            self.create_grid(
-                xmin,
-                xmax,
-                ymin,
-                ymax,
-                resolution,
-            )
-        )
-
-        block_averages = self.block_average(
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        resolution,
+        power=2.0,
+        max_points=None,
+    ):
+        for x, y in self.create_grid(
             xmin,
             xmax,
             ymin,
             ymax,
-            block_size,
-        )
-
-        statistics = self.statistics_summary()
-
-        mean_value = statistics.get(
-            "mean",
-            0.0,
-        )
-
-        n_blocks_x, n_blocks_y = (
-            self._block_shape(
-                xmin,
-                xmax,
-                ymin,
-                ymax,
-                block_size,
-            )
-        )
-
-        predictions: List[
-            Tuple[
-                Tuple[float, float],
-                float,
-            ]
-        ] = []
-
-        for x, y in grid_points:
-            block = self._block_index(
-                x,
-                y,
-                xmin,
-                ymin,
-                block_size,
-                n_blocks_x,
-                n_blocks_y,
+            resolution,
+        ):
+            yield (
+                (x, y),
+                self.idw(x, y, power, max_points),
             )
 
-            prediction = block_averages.get(
-                block,
-                mean_value,
+    def predict_grid_kriging(
+        self,
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        resolution,
+        variogram_model,
+        max_points=20,
+    ):
+        for x, y in self.create_grid(
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            resolution,
+        ):
+            yield (
+                (x, y),
+                self.ordinary_kriging(
+                    x,
+                    y,
+                    variogram_model,
+                    max_points,
+                ),
             )
 
-            predictions.append(
-                (
-                    (x, y),
-                    prediction,
+    def predict_grid_block(
+        self,
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        resolution,
+        block_size=10.0,
+    ):
+        self._require_data()
+
+        if block_size <= 0:
+            raise ValueError("Block size must be positive")
+
+        nx = max(1, math.ceil((xmax - xmin) / block_size))
+        ny = max(1, math.ceil((ymax - ymin) / block_size))
+
+        blocks = defaultdict(list)
+
+        for point in self.data:
+            if (
+                xmin <= point.x <= xmax
+                and ymin <= point.y <= ymax
+            ):
+                bx = min(
+                    int((point.x - xmin) / block_size),
+                    nx - 1,
                 )
+
+                by = min(
+                    int((point.y - ymin) / block_size),
+                    ny - 1,
+                )
+
+                blocks[(bx, by)].append(point.value)
+
+        global_mean = float(
+            np.mean(self.data_array[:, 2])
+        )
+
+        for x, y in self.create_grid(
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            resolution,
+        ):
+            bx = min(
+                int((x - xmin) / block_size),
+                nx - 1,
             )
 
-        return predictions
+            by = min(
+                int((y - ymin) / block_size),
+                ny - 1,
+            )
+
+            values = blocks.get((bx, by))
+
+            prediction = (
+                float(np.mean(values))
+                if values
+                else global_mean
+            )
+
+            yield (x, y), prediction
+
+    def statistics_summary(self):
+        self._require_data()
+
+        values = self.data_array[:, 2]
+        coordinates = self.data_array[:, :2]
+
+        return {
+            "n_points": int(len(values)),
+            "mean": float(np.mean(values)),
+            "variance": float(np.var(values)),
+            "std_dev": float(np.std(values)),
+            "min": float(np.min(values)),
+            "max": float(np.max(values)),
+            "median": float(np.median(values)),
+            "x_range_min": float(np.min(coordinates[:, 0])),
+            "x_range_max": float(np.max(coordinates[:, 0])),
+            "y_range_min": float(np.min(coordinates[:, 1])),
+            "y_range_max": float(np.max(coordinates[:, 1])),
+        }
+
+    def _fold_indices(self, k_folds):
+        self._require_data()
+
+        n = len(self.data)
+
+        if n < 3:
+            raise ValueError(
+                "At least three observations required"
+            )
+
+        if k_folds < 2:
+            raise ValueError("At least two folds required")
+
+        k_folds = min(k_folds, n)
+
+        indices = self.rng.permutation(n)
+
+        return np.array_split(indices, k_folds)
+
+    def cross_validate_idw(
+        self,
+        power=2.0,
+        k_folds=5,
+        max_points=None,
+    ):
+        folds = self._fold_indices(k_folds)
+
+        observed = []
+        predicted = []
+
+        all_indices = np.arange(len(self.data))
+
+        for test_indices in folds:
+            train_indices = np.setdiff1d(
+                all_indices,
+                test_indices,
+            )
+
+            train_data = [
+                self.data[int(i)]
+                for i in train_indices
+            ]
+
+            for index in test_indices:
+                point = self.data[int(index)]
+
+                estimate = self.idw(
+                    point.x,
+                    point.y,
+                    power,
+                    max_points,
+                    train_data,
+                )
+
+                observed.append(point.value)
+                predicted.append(estimate)
+
+        return calculate_metrics(observed, predicted)
+
+    def cross_validate_kriging(
+        self,
+        variogram_model=None,
+        k_folds=5,
+        max_points=20,
+        refit_variogram=True,
+        model_type="spherical",
+    ):
+        if not refit_variogram and variogram_model is None:
+            raise ValueError(
+                "A fixed variogram model is required"
+            )
+
+        folds = self._fold_indices(k_folds)
+
+        observed = []
+        predicted = []
+
+        all_indices = np.arange(len(self.data))
+
+        for test_indices in folds:
+            train_indices = np.setdiff1d(
+                all_indices,
+                test_indices,
+            )
+
+            train_data = [
+                self.data[int(i)]
+                for i in train_indices
+            ]
+
+            temporary = SimpleGeostat(
+                random_seed=self.random_seed
+            )
+
+            temporary.set_data(train_data)
+
+            if refit_variogram:
+                try:
+                    current_model, _ = temporary.fit_from_data(
+                        model_type=model_type
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        "Unable to fit training-fold variogram"
+                    ) from exc
+            else:
+                current_model = variogram_model
+
+            for index in test_indices:
+                point = self.data[int(index)]
+
+                estimate, _ = temporary.ordinary_kriging(
+                    point.x,
+                    point.y,
+                    current_model,
+                    max_points,
+                )
+
+                observed.append(point.value)
+                predicted.append(estimate)
+
+        return calculate_metrics(observed, predicted)
+
+
+def create_synthetic_data(
+    count=200,
+    seed=42,
+    noise=0.1,
+):
+    if count < 3:
+        raise ValueError("At least three points required")
+
+    rng = np.random.default_rng(seed)
+
+    x = rng.uniform(0, 100, count)
+    y = rng.uniform(0, 100, count)
+
+    values = (
+        np.sin(x / 20)
+        * np.cos(y / 20)
+        + rng.normal(0, noise, count)
+    )
+
+    return [
+        DataPoint(
+            float(px),
+            float(py),
+            float(value),
+        )
+        for px, py, value in zip(x, y, values)
+    ]
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Geostatistical interpolation and analysis"
+    )
+
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--input")
+    parser.add_argument("--output", default="predictions.csv")
+    parser.add_argument(
+        "--method",
+        choices=("idw", "kriging", "block"),
+        default="idw",
+    )
+    parser.add_argument(
+        "--model",
+        choices=MODELS,
+        default="spherical",
+    )
+    parser.add_argument("--resolution", type=int, default=20)
+    parser.add_argument("--power", type=float, default=2.0)
+    parser.add_argument("--max-points", type=int, default=20)
+    parser.add_argument("--block-size", type=float, default=10.0)
+    parser.add_argument("--max-lag", type=float)
+    parser.add_argument("--bins", type=int, default=15)
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--synthetic-points", type=int, default=200)
+    parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--strict-csv", action="store_true")
+    parser.add_argument("--no-header", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--xmin", type=float)
+    parser.add_argument("--xmax", type=float)
+    parser.add_argument("--ymin", type=float)
+    parser.add_argument("--ymax", type=float)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    geo = SimpleGeostat(random_seed=args.seed)
+
+    if args.input:
+        loaded, skipped = geo.load_csv(
+            args.input,
+            has_header=not args.no_header,
+            strict=args.strict_csv,
+        )
+    else:
+        geo.set_data(
+            create_synthetic_data(
+                count=args.synthetic_points,
+                seed=args.seed,
+            )
+        )
+        loaded = len(geo.data)
+        skipped = 0
+
+    if loaded < 3:
+        raise ValueError(
+            "At least three unique observations required"
+        )
+
+    summary = geo.statistics_summary()
+
+    xmin = (
+        args.xmin
+        if args.xmin is not None
+        else summary["x_range_min"]
+    )
+
+    xmax = (
+        args.xmax
+        if args.xmax is not None
+        else summary["x_range_max"]
+    )
+
+    ymin = (
+        args.ymin
+        if args.ymin is not None
+        else summary["y_range_min"]
+    )
+
+    ymax = (
+        args.ymax
+        if args.ymax is not None
+        else summary["y_range_max"]
+    )
+
+    report = {
+        "version": VERSION,
+        "method": args.method,
+        "loaded_points": loaded,
+        "skipped_rows": skipped,
+        "statistics": summary,
+    }
+
+    model = None
+
+    if args.method == "kriging":
+        model, experimental = geo.fit_from_data(
+            model_type=args.model,
+            max_lag=args.max_lag,
+            n_bins=args.bins,
+        )
+
+        report["variogram"] = {
+            "model": model.model_type,
+            "nugget": model.nugget,
+            "partial_sill": model.sill,
+            "total_sill": model.total_sill,
+            "range": model.range_param,
+            "bins": len(experimental.lags),
+        }
+
+    if args.validate:
+        if args.method == "idw":
+            metrics = geo.cross_validate_idw(
+                power=args.power,
+                k_folds=args.folds,
+                max_points=args.max_points,
+            )
+
+            report["validation"] = metrics.to_dict()
+
+        elif args.method == "kriging":
+            metrics = geo.cross_validate_kriging(
+                variogram_model=model,
+                k_folds=args.folds,
+                max_points=args.max_points,
+                refit_variogram=True,
+                model_type=args.model,
+            )
+
+            report["validation"] = metrics.to_dict()
+
+    if args.method == "idw":
+        predictions = geo.predict_grid_idw(
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            args.resolution,
+            args.power,
+            args.max_points,
+        )
+        include_variance = False
+
+    elif args.method == "kriging":
+        predictions = geo.predict_grid_kriging(
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            args.resolution,
+            model,
+            args.max_points,
+        )
+        include_variance = True
+
+    else:
+        predictions = geo.predict_grid_block(
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            args.resolution,
+            args.block_size,
+        )
+        include_variance = False
+
+    report["predictions_written"] = geo.save_csv(
+        args.output,
+        predictions,
+        include_variance,
+    )
+
+    report["output"] = str(Path(args.output).resolve())
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Geostat v{VERSION}")
+        print(f"Observations: {loaded}")
+        print(f"Skipped CSV rows: {skipped}")
+        print(f"Method: {args.method}")
+
+        if model:
+            print(f"Variogram: {model.model_type}")
+            print(f"Nugget: {model.nugget:.6f}")
+            print(f"Partial sill: {model.sill:.6f}")
+            print(f"Range: {model.range_param:.6f}")
+
+        if "validation" in report:
+            metrics = report["validation"]
+
+            print(f"MAE: {metrics['mae']:.6f}")
+            print(f"RMSE: {metrics['rmse']:.6f}")
+            print(f"Bias: {metrics['bias']:.6f}")
+            print(f"R2: {metrics['r2']:.6f}")
+
+        print(
+            f"Predictions written: "
+            f"{report['predictions_written']}"
+        )
+
+        print(f"Output: {report['output']}")
 
 
 if __name__ == "__main__":
-    geo = SimpleGeostat(random_seed=42)
-
-    for _ in range(200):
-        x = random.uniform(0, 100)
-        y = random.uniform(0, 100)
-
-        value = (
-            math.sin(x / 20)
-            * math.cos(y / 20)
-            + random.gauss(0, 0.1)
-        )
-
-        geo.data.append(
-            DataPoint(
-                x=x,
-                y=y,
-                value=value,
-            )
-        )
-
-    geo._build_spatial_index()
-
-    stats = geo.statistics_summary()
-
-    print(
-        f"Data points: "
-        f"{stats['n_points']:.0f}"
-    )
-
-    print(
-        f"Mean value: "
-        f"{stats['mean']:.4f}"
-    )
-
-    print(
-        f"Standard deviation: "
-        f"{stats['std_dev']:.4f}"
-    )
-
-    lags, gamma = geo.experimental_variogram(
-        max_lag=50,
-        n_bins=15,
-    )
-
-    if len(lags) >= 3 and len(gamma) >= 3:
-        spherical_model = (
-            geo.fit_variogram_model(
-                lags,
-                gamma,
-                model_type="spherical",
-            )
-        )
-
-        exponential_model = (
-            geo.fit_variogram_model(
-                lags,
-                gamma,
-                model_type="exponential",
-            )
-        )
-
-        gaussian_model = (
-            geo.fit_variogram_model(
-                lags,
-                gamma,
-                model_type="gaussian",
-            )
-        )
-
-        print(
-            "Spherical model - "
-            f"Nugget: "
-            f"{spherical_model.nugget:.4f}, "
-            f"Partial sill: "
-            f"{spherical_model.sill:.4f}, "
-            f"Range: "
-            f"{spherical_model.range_param:.4f}"
-        )
-
-        print(
-            "Exponential model - "
-            f"Nugget: "
-            f"{exponential_model.nugget:.4f}, "
-            f"Partial sill: "
-            f"{exponential_model.sill:.4f}, "
-            f"Range: "
-            f"{exponential_model.range_param:.4f}"
-        )
-
-        print(
-            "Gaussian model - "
-            f"Nugget: "
-            f"{gaussian_model.nugget:.4f}, "
-            f"Partial sill: "
-            f"{gaussian_model.sill:.4f}, "
-            f"Range: "
-            f"{gaussian_model.range_param:.4f}"
-        )
-
-        idw_rmse = geo.cross_validate_idw(
-            power=2,
-            k_folds=5,
-            max_points=20,
-        )
-
-        kriging_rmse_fixed = (
-            geo.cross_validate_kriging(
-                spherical_model,
-                k_folds=5,
-                max_points=20,
-                refit_variogram=False,
-            )
-        )
-
-        kriging_rmse_refit = (
-            geo.cross_validate_kriging(
-                spherical_model,
-                k_folds=5,
-                max_points=20,
-                refit_variogram=True,
-            )
-        )
-
-        print(
-            "IDW Cross-validation RMSE: "
-            f"{idw_rmse:.4f}"
-        )
-
-        print(
-            "Kriging fixed model RMSE: "
-            f"{kriging_rmse_fixed:.4f}"
-        )
-
-        print(
-            "Kriging refit model RMSE: "
-            f"{kriging_rmse_refit:.4f}"
-        )
-
-        grid_predictions_idw = (
-            geo.predict_grid_idw(
-                0,
-                100,
-                0,
-                100,
-                20,
-                power=2,
-                max_points=10,
-            )
-        )
-
-        geo.save_csv(
-            "predictions_idw.csv",
-            grid_predictions_idw,
-        )
-
-        grid_predictions_kriging = (
-            geo.predict_grid_kriging(
-                0,
-                100,
-                0,
-                100,
-                20,
-                spherical_model,
-                max_points=20,
-            )
-        )
-
-        kriging_results = [
-            (
-                (x, y),
-                value,
-            )
-            for (x, y), (value, _) in (
-                grid_predictions_kriging
-            )
-        ]
-
-        geo.save_csv(
-            "predictions_kriging.csv",
-            kriging_results,
-        )
-
-        block_predictions = (
-            geo.predict_grid_block(
-                0,
-                100,
-                0,
-                100,
-                10,
-                block_size=10,
-            )
-        )
-
-        geo.save_csv(
-            "block_predictions.csv",
-            block_predictions,
-        )
-
-        print(
-            "IDW grid predictions saved: "
-            f"{len(grid_predictions_idw)} points"
-        )
-
-        print(
-            "Kriging grid predictions saved: "
-            f"{len(grid_predictions_kriging)} points"
-        )
-
-        print(
-            "Block predictions saved: "
-            f"{len(block_predictions)} points"
-        )
-
-    else:
-        print(
-            "Insufficient data for variogram analysis"
-        )
+    try:
+        main()
+    except (
+        ValueError,
+        OSError,
+        ArithmeticError,
+        np.linalg.LinAlgError,
+    ) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
